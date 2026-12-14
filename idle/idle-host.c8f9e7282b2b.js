@@ -1,0 +1,956 @@
+/**
+ * Runs before the game client. Starts the game server in a Web Worker and points the client's
+ * socket and HTTP requests for the virtual host (idle.world) at it. Shows an OSRS-style loading
+ * bar until the world is up, and saves to IndexedDB when the app goes to the background.
+ */
+(() => {
+  const HOST = "idle.world";
+  const base = new URL(".", document.currentScript?.src ?? location.href).href;
+  // The game cache's data file: the app ships its own (build-site.mjs --app); the website reads the public copy.
+  const DAT2 = window.__IDLE_DAT2__
+    ? new URL(window.__IDLE_DAT2__, location.href).href
+    : "https://rsps.app/play/caches/osrs-242_2026-11-03/main_file_cache.dat2";
+
+  // ---- Loading bar ----------------------------------------------------------------------
+  const overlay = document.createElement("div");
+  overlay.id = "idle-boot";
+  overlay.innerHTML = `
+    <style>
+      #idle-boot{position:fixed;inset:0;z-index:2147483647;background:#000;display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font:12px/1.3 "RuneScape Small","Verdana",sans-serif;color:#fff;
+        padding:16px;padding-top:env(safe-area-inset-top);transition:opacity .4s}
+      #idle-boot .bar{width:min(304px,86vw);height:34px;border:1px solid #8c1111;padding:2px;box-sizing:border-box;position:relative;margin-top:10px}
+      #idle-boot .fill{height:100%;width:0;background:#8c1111;transition:width .2s}
+      #idle-boot .text{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-shadow:1px 1px #000}
+      #idle-boot .title{color:#ff981f;font-size:15px;text-shadow:1px 1px #000}
+      #idle-boot .tail{margin-top:14px;width:min(420px,92vw);max-height:30vh;overflow:hidden;color:#9f9f9f;font:10px/1.35 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;opacity:.75}
+      #idle-boot .note{display:none;margin-top:6px;max-width:min(340px,90vw);text-align:center;color:#c8c0a8;font-size:12px}
+      #idle-boot .err{color:#ff4040;margin-top:12px;max-width:92vw;text-align:center;display:none}
+      #idle-boot button{margin-top:12px;background:#3e3529;color:#ff981f;border:1px solid #000;padding:6px 14px;font:inherit;display:none}
+      #idle-boot .checkin{display:none;width:min(340px,90vw);max-height:62vh;overflow:auto;margin:0 0 14px;background:#3e3529;border:2px solid #000;box-shadow:inset 0 0 0 1px #5a5245;padding:12px 14px;box-sizing:border-box;font:13px/1.4 "RuneScape Small",Verdana,sans-serif}
+      #idle-boot .checkin.on{display:block}
+      #idle-boot .checkin h2{margin:0;color:#ff981f;font-size:17px;text-align:center;text-shadow:1px 1px #000}
+      #idle-boot .checkin .away{margin:2px 0 10px;text-align:center;color:#c8c0a8;font-size:12px}
+      #idle-boot .checkin .row{display:flex;align-items:baseline;gap:8px;padding:4px 0;border-top:1px solid rgba(0,0,0,.35)}
+      #idle-boot .checkin .row .name{flex:1;color:#fff}
+      #idle-boot .checkin .row .gain{color:#7fff7f;font-variant-numeric:tabular-nums}
+      #idle-boot .checkin .row .level{color:#ff981f;min-width:56px;text-align:right;font-variant-numeric:tabular-nums}
+      #idle-boot .checkin .row .used{color:#ff9a8a;font-variant-numeric:tabular-nums}
+      #idle-boot .checkin .rate{margin:0 0 8px;text-align:center;color:#fff;font-size:13px}
+      #idle-boot .checkin .rate b{color:#7fff7f;font-weight:400}
+      #idle-boot .checkin .state{margin-top:10px;padding:6px 8px;border-radius:3px;background:rgba(0,0,0,.25);font-size:12px;text-align:center}
+      #idle-boot .checkin .state.going{color:#7fff7f}
+      #idle-boot .checkin .state.stopped{color:#ffd166}
+      #idle-boot .checkin .note{margin-top:6px;color:#9f9a8a;font-size:11px;text-align:center}
+    </style>
+    <div class="checkin"></div>
+    <div class="title">${window.__IDLE_NEUTRAL__ ? "Loading" : "Idle World"}</div>
+    <div class="note"></div>
+    <div class="bar"><div class="fill"></div><div class="text">Loading - 0%</div></div>
+    <div class="err"></div><button type="button">Try again</button>
+    <div class="tail"></div>`;
+  const mount = () => document.body ? document.body.appendChild(overlay) : requestAnimationFrame(mount);
+  mount();
+  const fill = overlay.querySelector(".fill");
+  const label = overlay.querySelector(".text");
+  const tail = overlay.querySelector(".tail");
+  const err = overlay.querySelector(".err");
+  const retry = overlay.querySelector("button");
+  retry.onclick = () => location.reload();
+  const lines = [];
+  const setProgress = (p, stage) => {
+    const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+    fill.style.width = `${pct}%`;
+    label.textContent = `${stage ?? "Loading"} - ${pct}%`;
+  };
+  // ---- The iPhone app's watchdog ----------------------------------------------------------
+  /**
+   * ios-idle (GameViewController) covers a page that ended or went black with its own loading
+   * screen, and reloads it until the page says it draws: {type:"frame"} once the loading screen is
+   * up and again at the client's first login-screen/world frame, then {type:"heartbeat"} every 3 s
+   * while frames are being drawn. Heartbeats stopping while the app is in front reads as a frozen or
+   * black page, and the app starts it again. A reload the app made carries `?crash=<why>&crashes=N`
+   * (crashes it counted in the last 10 minutes), read by Crash below. Only inside the app: the
+   * handler doesn't exist anywhere else (the website and the home screen app send nothing).
+   */
+  const AppWatch = (() => {
+    const handler = window.webkit?.messageHandlers?.idle;
+    const send = (message) => { try { handler?.postMessage(message); } catch {} };
+    const query = new URLSearchParams(location.search);
+    const reload = { reason: query.get("crash"), crashes: Number(query.get("crashes")) || 0 };
+    if (query.has("crash") || query.has("crashes")) {
+      // Off the address: a reload of the page itself (Try again, lost graphics) isn't the app's.
+      query.delete("crash");
+      query.delete("crashes");
+      try { history.replaceState(history.state, "", `${location.pathname}${query.toString() ? `?${query}` : ""}${location.hash}`); } catch {}
+    }
+    if (!handler) return { reload, send };
+    let ticks = 0;
+    const tick = () => { ticks += 1; requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+    // The loading screen is on screen: two animation frames after it's in the page.
+    const bootDrawn = () => {
+      if (!overlay.isConnected) return requestAnimationFrame(bootDrawn);
+      requestAnimationFrame(() => requestAnimationFrame(() => send({ type: "frame", stage: "boot" })));
+    };
+    bootDrawn();
+    let clientDrawn = false;
+    let lastTicks = -1;
+    setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      const client = window.__osrsClient;
+      const state = client?.gameState;
+      const frames = client?.renderer?.stats?.frameCount;
+      if (!clientDrawn && (state === 10 || state === 30) && frames > 0) {
+        clientDrawn = true;
+        send({ type: "frame", stage: state === 30 ? "world" : "login" });
+      }
+      // No animation frame since the last beat: nothing is being drawn, so no heartbeat.
+      if (ticks === lastTicks) return;
+      lastTicks = ticks;
+      send({ type: "heartbeat", state: state ?? null, frames: frames ?? null });
+    }, 3000);
+    return { reload, send };
+  })();
+
+  // ---- Crash recovery -------------------------------------------------------------------
+  /**
+   * The page marks itself running while it's in front, and clears the mark when it goes to the
+   * background or closes. A mark still there at start means the last session ended without that:
+   * iOS killed the page (its memory limit) and the app reloaded it. The iPhone app also says so
+   * itself (AppWatch `?crash=`), for a page it found frozen or black, whose mark pagehide cleared.
+   * The world saves every 10 s and right after teleports, so it picks up where you were. Safe mode
+   * starts you at the hub instead, so a place that keeps crashing can't trap you:
+   * - two crashes within 10 minutes (here, or as the app counted them), or
+   * - a crash where the save put you at the last crash too (the save written right after a
+   *   teleport would otherwise send you back to the spot every time), or
+   * - a crash at a spot that already sent you to the hub in the last 12 hours.
+   * The spot is where the last save put the character (the worker reports it with each save).
+   */
+  const RUNNING = "idle-world:running";
+  const CRASHES = "idle-world:crashes"; // [{ t, at: [x, y, z] | null }]
+  const SPOT = "idle-world:spot"; // [x, y, z]: where the last save put the character
+  const AVOID = "idle-world:crash-spots"; // [{ t, at }]: spots that sent you to the hub
+  /** Set by the lost-graphics reload: it goes through pagehide, which clears the running mark. */
+  const FORCED = "idle-world:forced-reload";
+  const SAFE_WINDOW_MS = 10 * 60_000;
+  const SAME_SPOT_MS = 60 * 60_000;
+  const AVOID_MS = 12 * 60 * 60_000;
+  const NEAR_TILES = 64;
+  const Crash = (() => {
+    let crashed = false;
+    let safeMode = false;
+    let why = null;
+    const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key) || "null") ?? fallback; } catch { return fallback; } };
+    const write = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
+    const near = (a, b) => Array.isArray(a) && Array.isArray(b) && Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])) <= NEAR_TILES;
+    try {
+      const now = Date.now();
+      crashed = localStorage.getItem(RUNNING) === "1" || localStorage.getItem(FORCED) === "1" || !!AppWatch.reload.reason;
+      localStorage.removeItem(FORCED);
+      const spot = read(SPOT, null);
+      // Older pages kept bare times.
+      const list = read(CRASHES, []);
+      const crashes = (Array.isArray(list) ? list : []).map((c) => (typeof c === "number" ? { t: c, at: null } : c)).filter((c) => c && now - c.t < SAME_SPOT_MS);
+      const avoidList = read(AVOID, []);
+      const avoid = (Array.isArray(avoidList) ? avoidList : []).filter((a) => a && now - a.t < AVOID_MS);
+      if (crashed) {
+        const previous = crashes[crashes.length - 1];
+        crashes.push({ t: now, at: spot });
+        const recent = crashes.filter((c) => now - c.t < SAFE_WINDOW_MS).length;
+        if (recent >= 2) why = `${recent} crashes in ${SAFE_WINDOW_MS / 60_000} minutes`;
+        else if (AppWatch.reload.crashes >= 2) why = `the app counted ${AppWatch.reload.crashes} crashes in 10 minutes`;
+        else if (near(spot, previous?.at)) why = "the last crash was at the same spot";
+        else if (avoid.some((a) => near(a.at, spot))) why = "this spot crashed the game before";
+        safeMode = why != null;
+        if (safeMode) for (const c of crashes) if (c.at && !avoid.some((a) => near(a.at, c.at))) avoid.push({ t: now, at: c.at });
+        console.info(`[idle-crash] restarted after a crash${AppWatch.reload.reason ? ` (app: ${AppWatch.reload.reason}, ${AppWatch.reload.crashes} in 10 min)` : ""}; save at ${spot ? spot.join(",") : "unknown"}; ${safeMode ? `safe mode: ${why}` : `${recent} in ${SAFE_WINDOW_MS / 60_000} min, no safe mode`}`);
+      }
+      // Safe mode spends the streak: the next crash starts a new count instead of looping to the hub.
+      write(CRASHES, safeMode ? [] : crashes);
+      write(AVOID, avoid);
+    } catch { /* no storage: nothing to recover */ }
+    const mark = (on) => { try { if (on) localStorage.setItem(RUNNING, "1"); else localStorage.removeItem(RUNNING); } catch {} };
+    mark(document.visibilityState !== "hidden");
+    const forcedReload = () => { try { localStorage.setItem(FORCED, "1"); } catch {} };
+    /** The worker saved: where the save puts the character now. */
+    const saved = (at) => { if (Array.isArray(at) && at.length >= 2) write(SPOT, at); };
+    // The app's own count starts again too.
+    if (safeMode) AppWatch.send({ type: "safe-mode", why });
+    return { crashed, safeMode, mark, forcedReload, saved };
+  })();
+  // Safe mode also draws less of the world for this run (client PerformancePolicy.ts).
+  window.__IDLE_SAFE_MODE__ = Crash.safeMode;
+  if (Crash.crashed) {
+    const note = overlay.querySelector(".note");
+    note.textContent = Crash.safeMode
+      ? "The game kept closing here, so you'll start at the hub. Your progress is saved."
+      : "The game closed unexpectedly. Picking up where you left off.";
+    note.style.display = "block";
+  }
+  const showTail = (text) => {
+    lines.push(text.split("\n")[0].slice(0, 160));
+    if (lines.length > 8) lines.shift();
+    tail.textContent = lines.join("\n");
+  };
+
+  // ---- Check-in: what happened while you were away, before the world has loaded -----------
+  /**
+   * The moment the app opens, from the summary the game left when it was put away (Idle.plugin.js
+   * checkinOf): time away, XP and levels, what was made and used, and whether the run is still going
+   * or stopped (out of an input, the cap). An estimate: the world pays the exact amounts as you enter.
+   * The card stays up, over the loading, until you're standing in the world.
+   */
+  const CHECKIN = "idle-world:checkin";
+  const PENDING = "idle-world:pending-task"; // { username, task }: kept until a newer run replaces it
+  const Checkin = (() => {
+    const read = () => { try { return JSON.parse(localStorage.getItem(CHECKIN) || "null"); } catch { return null; } };
+    const save = (checkin) => {
+      try {
+        if (checkin?.task) localStorage.setItem(PENDING, JSON.stringify({ username: checkin.username, task: checkin.task }));
+        checkin ? localStorage.setItem(CHECKIN, JSON.stringify({ ...checkin, task: undefined })) : localStorage.removeItem(CHECKIN);
+      } catch {}
+    };
+    /** The kept task for the worker's boot (never removed here: the game knows which it paid). */
+    const pending = () => { try { return JSON.parse(localStorage.getItem(PENDING) || "null"); } catch { return null; } };
+    /** In the world: the card has been seen (the next run, put away, writes a new one). */
+    const seen = () => { try { localStorage.removeItem(CHECKIN); } catch {} };
+    const xpForLevel = (() => {
+      const table = [0, 0];
+      let points = 0;
+      for (let level = 1; level < 99; level += 1) {
+        points += Math.floor(level + 300 * 2 ** (level / 7));
+        table[level + 1] = Math.floor(points / 4);
+      }
+      return table;
+    })();
+    const levelOf = (xp) => { let level = 1; while (level < 99 && xp >= xpForLevel[level + 1]) level += 1; return level; };
+    const duration = (ms) => {
+      const minutes = Math.floor(ms / 60_000);
+      if (minutes < 60) return `${minutes}m`;
+      const h = Math.floor(minutes / 60);
+      return h >= 24 && minutes % 60 === 0 ? `${h}h` : `${h}h ${minutes % 60}m`;
+    };
+    const number = (n) => Math.floor(n).toLocaleString("en-US");
+    const escape = (text) => String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    let shown = false;
+
+    function render(checkin) {
+      if (!checkin || checkin.version !== 1 || !(checkin.logoutAt > 0)) return false;
+      const away = Date.now() - checkin.logoutAt;
+      if (!(away >= (checkin.minimumAwayMs ?? 60_000))) return false;
+      const lasts = checkin.lastsMs ?? Infinity;
+      const ran = Math.max(0, Math.min(away, checkin.capMs ?? Infinity, lasts));
+      const hoursRan = ran / 3_600_000;
+      const rows = [];
+      for (const [skill, perHour] of Object.entries(checkin.xpPerHour ?? {})) {
+        const gained = perHour * hoursRan;
+        if (gained < 1) continue;
+        const now = checkin.xpNow?.[skill] ?? 0;
+        const from = levelOf(now);
+        const to = levelOf(Math.min(200_000_000, now + gained));
+        rows.push(`<div class="row"><span class="name">${escape(skill)}</span><span class="gain">+${number(gained)} xp</span><span class="level">${to > from ? `${from} → ${to}` : `lvl ${from}`}</span></div>`);
+      }
+      if (checkin.killsPerHour > 0) {
+        rows.push(`<div class="row"><span class="name">Kills</span><span class="gain">+${number(checkin.killsPerHour * hoursRan)}</span><span class="level"></span></div>`);
+      }
+      for (const item of checkin.items ?? []) {
+        const amount = Math.abs(item.perHour) * hoursRan;
+        const shownAmount = item.perHour < 0 ? Math.min(amount, item.have ?? amount) : amount;
+        if (shownAmount < 1) continue;
+        rows.push(item.perHour > 0
+          ? `<div class="row"><span class="name">${escape(item.name)}</span><span class="gain">+${number(shownAmount)}</span><span class="level">to bank</span></div>`
+          : `<div class="row"><span class="name">${escape(item.name)}</span><span class="used">−${number(shownAmount)}</span><span class="level">used</span></div>`);
+      }
+      const slayer = checkin.slayer;
+      if (slayer?.left > 0) {
+        // The Idle World chains Slayer tasks: the task running out moves on to the next one.
+        const more = Math.max(0, (slayer.chain ?? 1) - 1);
+        const done = checkin.killsPerHour * hoursRan >= slayer.left;
+        const then = more > 0 ? `then up to ${more} more task${more === 1 ? "" : "s"}, then off task` : "then off task";
+        rows.push(`<div class="row slayer"><span class="name">Slayer</span><span class="gain">${escape(slayer.task)}: ${done ? "done" : `${number(slayer.left)} left`}</span><span class="level"></span></div>`);
+        if (done) rows.push(`<div class="row"><span class="name">Next</span><span class="gain">${escape(then[0].toUpperCase() + then.slice(1))}</span><span class="level">details in game</span></div>`);
+      }
+      const xpPerHour = Object.values(checkin.xpPerHour ?? {}).reduce((sum, value) => sum + (Number(value) || 0), 0);
+      const rate = xpPerHour >= 1 ? `<div class="rate">This activity gave <b>${number(xpPerHour)} XP</b> per hour</div>` : "";
+      let state;
+      if (lasts <= away && lasts <= (checkin.capMs ?? Infinity)) {
+        state = `<div class="state stopped">Stopped after ${duration(lasts)}: ${escape(checkin.stopReason ?? "it ran out")}</div>`;
+      } else if (away >= (checkin.capMs ?? Infinity)) {
+        state = `<div class="state stopped">Reached the ${duration(checkin.capMs)} limit: start it again to keep going</div>`;
+      } else {
+        const left = Math.min(lasts, checkin.capMs ?? Infinity) - away;
+        state = `<div class="state going">Still going${Number.isFinite(left) ? ` · about ${duration(left)} left` : ""}</div>`;
+      }
+      const card = overlay.querySelector(".checkin");
+      card.innerHTML = `<h2>Welcome back</h2><div class="away">Away ${duration(away)} · ${escape(checkin.activity ?? "training")}</div>${rate}${rows.join("") || '<div class="row"><span class="name">Nothing gained yet</span></div>'}${state}<div class="note">Entering the world…</div>`;
+      card.classList.add("on");
+      return true;
+    }
+
+    return {
+      save,
+      pending,
+      seen,
+      /** Shows the card when there's something to show; true when it's up. */
+      open() { shown = render(read()); return shown; },
+      get shown() { return shown; },
+    };
+  })();
+  Checkin.open();
+
+  // ---- Start-up timings -------------------------------------------------------------------
+  /**
+   * When each start-up phase ended, in ms since the page started loading: the page, the world's
+   * worker (its own marks and the server's phases, runtime/worker.js and BootTimings.ts) and the
+   * client (its game states, polled), up to the first frame of the world. Logged as one line once
+   * you're in the world, so the app's log (idle-log.txt) shows where a slow start went; also
+   * window.__idleBootTimings for tests.
+   */
+  const BootLog = (() => {
+    const marks = [];
+    let server = null;
+    let done = false;
+    const mark = (name, at = performance.now()) => { if (!done) marks.push([name, Math.round(at)]); };
+    const fromEpoch = (epoch) => epoch - performance.timeOrigin;
+    mark("host start");
+    const report = () => {
+      if (done) return;
+      done = true;
+      const ms = (v) => `${Math.round(v)}ms`;
+      const phases = server?.phases?.map((p) => `${p.name} ${ms(p.ms)}`).join(", ") ?? "";
+      const plugins = server?.plugins?.slice(0, 8).map((p) => `${p.name} ${ms(p.ms)}`).join(", ") ?? "";
+      window.__idleBootTimings = { marks: marks.slice(), server };
+      console.info(`[boot] ${marks.map(([name, at]) => `${name} @${at}`).join(", ")}`);
+      if (server) console.info(`[boot] server: ${phases}; slowest of ${server.pluginCount} plugins: ${plugins}`);
+    };
+    /** The client's game states up to the first frame of the world, polled while it starts. */
+    const watchClient = () => {
+      let state = null;
+      let created = false;
+      let initialised = false;
+      const started = performance.now();
+      const timer = setInterval(() => {
+        const client = window.__osrsClient ?? window.osrsClient;
+        if (window.osrsClient && !created) { created = true; mark("client created"); }
+        if (window.__osrsClient && !initialised) { initialised = true; mark("client initialised"); }
+        const now = client?.gameState;
+        if (now !== undefined && now !== state) { state = now; mark(`client state ${now}`); }
+        let ready = false;
+        try { ready = now === 30 && client.renderer.mapManager.isSceneReady(client.renderer.stats.frameCount); } catch {}
+        if (ready) mark("first world frame");
+        if (ready || performance.now() - started > 180_000) { clearInterval(timer); report(); }
+      }, 50);
+    };
+    return {
+      mark,
+      watchClient,
+      /** The worker's marks (epoch ms) and the server's phases, sent with "Ready". */
+      world(timings) {
+        for (const [name, epoch] of timings?.marks ?? []) mark(`world: ${name}`, fromEpoch(epoch));
+        server = timings?.server ?? null;
+        marks.sort((a, b) => a[1] - b[1]);
+      },
+    };
+  })();
+
+  // ---- Game client: loads while the world starts --------------------------------------------
+  /**
+   * The client loads (its code, the game cache, the login screen) while the world's worker starts:
+   * they don't wait on each other until the login, which the client holds until the world is up
+   * (window.__idleWorldReady, OsrsClient tryAutoLogin; its socket and requests would wait in the
+   * worker anyway). In safe mode (repeated crashes) the client starts only once the
+   * world is up, as it always used to, so the two loading peaks of memory never stack.
+   */
+  let worldReady;
+  window.__idleWorldReady = new Promise((resolve) => { worldReady = resolve; });
+  let clientStarted = false;
+  const startClient = () => {
+    if (clientStarted) return;
+    if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", startClient, { once: true }); return; }
+    clientStarted = true;
+    BootLog.mark("client started");
+    BootLog.watchClient();
+    for (const held of document.querySelectorAll("script[data-idle-client]")) {
+      const script = document.createElement("script");
+      script.src = held.dataset.idleClient;
+      document.body.appendChild(script);
+    }
+  };
+
+  const hideOverlay = () => {
+    if (!overlay.isConnected) return;
+    overlay.style.opacity = "0";
+    setTimeout(() => overlay.remove(), 450);
+  };
+  /** With the check-in up: keep it over the client's loading until you're in the world. */
+  const waitForWorld = () => {
+    setProgress(1, "Entering the world");
+    const started = Date.now();
+    let onLogin = 0;
+    const check = () => {
+      const state = window.__osrsClient?.gameState;
+      if (state === 30) { Checkin.seen(); return hideOverlay(); }
+      // Left on the login screen (no account kept signed in): the card steps aside.
+      onLogin = state === 10 ? onLogin || Date.now() : 0;
+      if ((onLogin && Date.now() - onLogin > 1500) || Date.now() - started > 90_000) return hideOverlay();
+      setTimeout(check, 250);
+    };
+    check();
+  };
+
+  // ---- Server worker --------------------------------------------------------------------
+  let ready = false;
+  const files = window.__IDLE_FILES__ ?? { worker: "server-worker.js", server: "server.pack", cache: "cache.pack" };
+  const worker = new Worker(`${base}${files.worker}`);
+  const sockets = new Map();
+  const requests = new Map();
+  let nextId = 1;
+  worker.onmessage = (event) => {
+    const m = event.data;
+    switch (m.type) {
+      case "status":
+        if (!ready) setProgress(m.progress ?? 0, m.stage);
+        if (m.ready) {
+          ready = true;
+          BootLog.world(m.timings);
+          BootLog.mark("world ready");
+          worldReady();
+          // The iPhone app (ios-idle): this version of the game works (SiteUpdater keeps it).
+          try { window.webkit?.messageHandlers?.idleApp?.postMessage("world-ready"); } catch {}
+          startClient();
+          setTimeout(() => Backup.remind(), 20_000);
+          setInterval(() => Backup.remind(), 30 * 60_000);
+          if (Checkin.shown) waitForWorld(); else hideOverlay();
+        }
+        break;
+      case "log":
+        if (!ready) showTail(m.text);
+        if (m.level === "error") console.error("[world]", m.text); else console.log("[world]", m.text);
+        break;
+      case "failed":
+        try { window.webkit?.messageHandlers?.idleApp?.postMessage("world-failed"); } catch {}
+        err.textContent = `The world failed to start: ${m.error}`;
+        err.style.display = retry.style.display = "block";
+        break;
+      case "exit":
+        if (!ready) { err.textContent = "The world stopped while loading."; err.style.display = retry.style.display = "block"; }
+        break;
+      case "ws-open": sockets.get(m.id)?._open(); break;
+      case "ws-data": sockets.get(m.id)?._data(m.data, m.text); break;
+      case "ws-close": sockets.get(m.id)?._closed(m.code, m.reason); break;
+      case "flushed": flushed.get(m.id)?.(); flushed.delete(m.id); break;
+      case "saved": Crash.saved(m.at); break;
+      case "host": if (m.action === "backup") Backup.open(); break;
+      case "idle-status": Badge.show(m.safe, m.activity, m.second, m.note); break;
+      case "mem": MemLog.answered(m.id, m.sample); break;
+      case "checkin": Checkin.save(m.checkin); break;
+      case "http-response": {
+        const pending = requests.get(m.id);
+        requests.delete(m.id);
+        pending?.(new Response(m.status === 204 || m.status === 304 ? null : m.body, { status: m.status, headers: m.headers }));
+        break;
+      }
+    }
+  };
+  worker.onerror = (e) => { err.textContent = `World error: ${e.message}`; err.style.display = retry.style.display = "block"; };
+  // The iPhone app hands over its copy of the save (window.__IDLE_APP_SAVE__, ios-idle/): it goes in
+  // first when this storage has none. Backup is defined further down; this runs once the script has.
+  const appSave = window.__IDLE_APP_SAVE__;
+  delete window.__IDLE_APP_SAVE__;
+  Promise.resolve()
+    .then(() => (typeof appSave === "string" && appSave ? Backup.restoreIfEmpty(appSave) : false))
+    .catch((e) => console.warn("[idle] app save restore failed", e))
+    .then(() => BootLog.mark("world boot sent"))
+    .then(() => worker.postMessage({ type: "boot", serverUrl: `${base}${files.server}`, cacheUrl: `${base}${files.cache}`, cacheDat2Url: DAT2, env: {}, pending: Checkin.pending(), crashed: Crash.crashed, safeMode: Crash.safeMode, testHooks: window.__IDLE_TEST_HOOKS__ === true, rangeReads: window.__IDLE_APP__ === true }))
+    .then(() => { if (!Crash.safeMode) startClient(); });
+
+  // ---- Memory log -----------------------------------------------------------------------
+  /**
+   * Every 10 s while in front, a small memory sample goes into a ring in localStorage: the page's
+   * heap (where the browser tells it; not Safari), the world worker's heap and what the world holds
+   * (map regions, NPCs, players, objects, ground items), what the client holds (map squares, NPCs,
+   * players, cached definitions and models) and where the player is. localStorage outlives the page,
+   * so when iOS closes it (its memory limit) or the graphics are lost and it reloads, the next start
+   * writes the last samples to the log: console.info reaches the iPhone app's idle-log.txt
+   * (GameViewController logScript), so the samples come with the log the player sends.
+   */
+  const MemLog = (() => {
+    const KEY = "idle-world:memlog";
+    const REASON = "idle-world:reload-reason";
+    const KEEP = 30; // five minutes
+    const REPORT = 8; // samples written to the log after a crash
+    const EVERY_MS = 10_000;
+    const mb = (bytes) => (bytes > 0 ? Math.round(bytes / 1048576) : undefined);
+    let ring = [];
+    try { ring = JSON.parse(localStorage.getItem(KEY) || "[]"); if (!Array.isArray(ring)) ring = []; } catch { ring = []; }
+    const save = () => { try { localStorage.setItem(KEY, JSON.stringify(ring)); } catch {} };
+
+    /** Sizes of the Map/Set fields of a few of the client's loaders: what its caches hold. */
+    const cacheCount = (client) => {
+      let total = 0;
+      for (const name of ["modelLoader", "textureLoader", "objModelLoader", "locTypeLoader", "npcTypeLoader", "objTypeLoader", "seqTypeLoader", "seqFrameLoader", "spotAnimTypeLoader", "basTypeLoader", "idkTypeLoader"]) {
+        const loader = client[name];
+        if (!loader || typeof loader !== "object") continue;
+        for (const key of Object.keys(loader)) {
+          const value = loader[key];
+          if (value instanceof Map || value instanceof Set) total += value.size;
+        }
+      }
+      return total;
+    };
+    const clientSample = () => {
+      const client = window.__osrsClient;
+      if (!client) return undefined;
+      const out = { state: client.gameState };
+      try {
+        const maps = client.renderer?.mapManager;
+        if (maps?.mapSquares) { out.maps = maps.mapSquares.size; out.visible = maps.visibleMapCount; }
+        out.npcs = client.npcEcs?.getActiveCount?.();
+        out.players = client.playerEcs?.size?.();
+        out.cached = cacheCount(client);
+      } catch {}
+      return out;
+    };
+    let askId = 0;
+    const asked = new Map();
+    /** The worker's part, or nothing after a second (a busy or stuck world still gets the page's part). */
+    const askWorker = () => new Promise((resolve) => {
+      const id = ++askId;
+      asked.set(id, resolve);
+      try { worker.postMessage({ type: "mem", id }); } catch { asked.delete(id); return resolve(undefined); }
+      setTimeout(() => { if (asked.delete(id)) resolve(undefined); }, 1000);
+    });
+    const answered = (id, sample) => { const resolve = asked.get(id); asked.delete(id); resolve?.(sample); };
+
+    const record = async () => {
+      const memory = performance.memory;
+      const sample = { t: Date.now(), page: mb(memory?.usedJSHeapSize), pageTotal: mb(memory?.totalJSHeapSize) };
+      sample.world = await askWorker();
+      sample.client = clientSample();
+      ring.push(sample);
+      if (ring.length > KEEP) ring.splice(0, ring.length - KEEP);
+      save();
+      return sample;
+    };
+
+    const clock = (t) => new Date(t).toTimeString().slice(0, 8);
+    const part = (label, value) => (value == null ? "" : ` ${label} ${value}`);
+    /** One log line per sample, e.g. "18:42:10 page 312/350 MB | world heap 210 MB regions 24 ...". */
+    const line = (s) => {
+      const w = s.world ?? {};
+      const c = s.client ?? {};
+      const page = s.page != null ? `page ${s.page}/${s.pageTotal ?? "?"} MB` : "page heap n/a";
+      const world = s.world
+        ? `world${part("heap", w.heap != null ? `${w.heap} MB` : null)}${part("regions", w.regions)}${part("npcs", w.npcs)}${w.activeNpcs != null ? ` (${w.activeNpcs} active)` : ""}${part("players", w.players)}${part("objects", w.objects)}${part("items", w.items)}${part("files", w.files)}`
+        : "world no answer";
+      const client = s.client
+        ? `client${part("state", c.state)}${part("maps", c.maps != null ? `${c.maps}${c.visible != null ? `/${c.visible} shown` : ""}` : null)}${part("npcs", c.npcs)}${part("players", c.players)}${part("cached", c.cached)}`
+        : "client not started";
+      const where = w.at ? ` | at ${w.at.join(",")}${w.area ? ` ${w.area}` : ""}` : "";
+      return `${clock(s.t)} ${page} | ${world} | ${client}${where}`;
+    };
+
+    /** At start after a crash or a graphics reload: the last samples before it, into the log. */
+    const reportIfCrashed = () => {
+      let reason = null;
+      try { reason = localStorage.getItem(REASON); localStorage.removeItem(REASON); } catch {}
+      // A graphics reload goes through pagehide, which clears the running mark: its stored reason counts too.
+      if (!Crash.crashed && !reason) return;
+      const last = ring.slice(-REPORT);
+      const why = reason ?? "the page ended without closing (iOS memory limit, or the app was stopped)";
+      console.info(`[idle-mem] restarted after: ${why}. ${last.length ? `Memory in the last ${Math.round((Date.now() - last[0].t) / 1000)} s before it (newest last):` : "No memory samples were kept."}`);
+      for (const s of last) console.info(`[idle-mem] ${line(s)}`);
+      // Written to the log: the next crash reports its own samples.
+      ring = [];
+      save();
+    };
+
+    const start = () => {
+      setInterval(() => { if (document.visibilityState !== "hidden") record().catch(() => {}); }, EVERY_MS);
+    };
+    /** Before the page reloads itself (lost graphics): why, and a sample from right then. */
+    const beforeReload = (why) => {
+      try { localStorage.setItem(REASON, why); } catch {}
+      return record().catch(() => {});
+    };
+    return { reportIfCrashed, start, record, answered, beforeReload, line, samples: () => ring.slice() };
+  })();
+  MemLog.reportIfCrashed();
+  MemLog.start();
+
+  // ---- WebSocket for idle.world ---------------------------------------------------------
+  const NativeWebSocket = window.WebSocket;
+  class WorldSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = String(url);
+      this.readyState = 0;
+      this.binaryType = "blob";
+      this.bufferedAmount = 0;
+      this.protocol = "";
+      this.extensions = "";
+      this.onopen = this.onmessage = this.onclose = this.onerror = null;
+      this.id = nextId++;
+      sockets.set(this.id, this);
+      worker.postMessage({ type: "ws-open", id: this.id, url: this.url, port: Number(new URL(this.url).port) || 43594 });
+    }
+    _emit(type, init) {
+      const event = type === "message" ? new MessageEvent("message", init) : type === "close" ? new CloseEvent("close", init) : new Event(type);
+      this[`on${type}`]?.(event);
+      this.dispatchEvent(event);
+    }
+    _open() { this.readyState = 1; this._emit("open"); }
+    _data(buffer, text) {
+      if (this.readyState !== 1) return;
+      const data = text ? new TextDecoder().decode(buffer) : this.binaryType === "arraybuffer" ? buffer : new Blob([buffer]);
+      this._emit("message", { data });
+    }
+    _closed(code, reason) {
+      if (this.readyState === 3) return;
+      const wasOpen = this.readyState === 1;
+      this.readyState = 3;
+      sockets.delete(this.id);
+      if (!wasOpen) this._emit("error");
+      this._emit("close", { code: code ?? 1006, reason: reason ?? "", wasClean: code === 1000 });
+    }
+    send(data) {
+      if (this.readyState !== 1) throw new DOMException("WebSocket is not open", "InvalidStateError");
+      if (typeof data === "string") { worker.postMessage({ type: "ws-data", id: this.id, data, text: true }); return; }
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data.slice(0)) : new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      worker.postMessage({ type: "ws-data", id: this.id, data: bytes.buffer }, [bytes.buffer]);
+    }
+    close(code = 1000, reason = "") {
+      if (this.readyState >= 2) return;
+      worker.postMessage({ type: "ws-close", id: this.id, code, reason });
+      this.readyState = 2;
+      setTimeout(() => this._closed(code, reason), 0);
+    }
+  }
+  Object.assign(WorldSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+  const isWorld = (url) => { try { return new URL(String(url), location.href).hostname === HOST; } catch { return false; } };
+  window.WebSocket = new Proxy(NativeWebSocket, {
+    construct(target, args) { return isWorld(args[0]) ? new WorldSocket(args[0]) : new target(...args); },
+  });
+
+  // ---- fetch for idle.world -------------------------------------------------------------
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" || input instanceof URL ? String(input) : input.url;
+    if (!isWorld(url)) return nativeFetch(input, init);
+    const u = new URL(url, location.href);
+    const method = init.method ?? (input instanceof Request ? input.method : "GET");
+    const headers = Object.fromEntries(new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined)));
+    const body = init.body != null ? await new Response(init.body).arrayBuffer() : undefined;
+    const id = nextId++;
+    return new Promise((resolve) => {
+      requests.set(id, resolve);
+      worker.postMessage({ type: "http", id, method, url: u.pathname + u.search, headers, body, port: Number(u.port) || 43594 });
+    });
+  };
+
+  // ---- Save when the app goes to the background ------------------------------------------
+  let flushId = 0;
+  const flushed = new Map();
+  const flush = (suspend = false) => {
+    const id = ++flushId;
+    worker.postMessage({ type: "flush", id, suspend });
+    return new Promise((resolve) => { flushed.set(id, resolve); setTimeout(resolve, 5000); });
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") { Crash.mark(false); flush(true); }
+    else { Crash.mark(true); worker.postMessage({ type: "resume" }); }
+  });
+  window.addEventListener("pagehide", () => { Crash.mark(false); flush(true); });
+  // Every 10 s (a save is ~40 KB), and the world also saves right after a teleport: a crash loses
+  // seconds, not the trip you just took (IdleWorld.plugin.js).
+  setInterval(() => flush(false), 10_000);
+
+  // ---- Lost graphics ---------------------------------------------------------------------
+  /**
+   * iOS can take the game's WebGL picture away when the phone is short on graphics memory. The
+   * game keeps running, but the screen stays black and never comes back by itself. Save and load
+   * the page again: it counts as a crash, so the run carries on where it was, and a second one
+   * within a few minutes starts in safe mode, which draws less of the world.
+   */
+  (() => {
+    const contexts = [];
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+      const ctx = getContext.call(this, kind, ...rest);
+      if (ctx && /webgl/.test(String(kind)) && !contexts.includes(ctx)) contexts.push(ctx);
+      return ctx;
+    };
+    let reloading = false;
+    const recover = (why) => {
+      if (reloading || document.visibilityState === "hidden") return;
+      reloading = true;
+      console.log(`[world] graphics lost (${why}); saving and reloading`);
+      // Counts as a crash on the next start (safe mode after two), whatever pagehide clears.
+      Crash.forcedReload();
+      MemLog.beforeReload(`graphics lost (${why})`).then(() => flush(false)).then(() => location.reload());
+    };
+    document.addEventListener("webglcontextlost", (e) => {
+      if (!(e.target instanceof HTMLCanvasElement)) return;
+      // Hidden pages may lose it on purpose and get it back: check again once shown.
+      setTimeout(() => contexts.some((gl) => gl.isContextLost()) && recover("context lost"), 1500);
+    }, true);
+    // The event doesn't always fire when iOS ends the graphics process: look every few seconds.
+    setInterval(() => { if (contexts.some((gl) => { try { return gl.isContextLost(); } catch { return false; } })) recover("context gone"); }, 3000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") setTimeout(() => contexts.some((gl) => gl.isContextLost()) && recover("lost while away"), 2000);
+    });
+  })();
+
+  // ---- "Safe to leave" badge -------------------------------------------------------------
+  /**
+   * A small pill at the top of the screen while what you're doing keeps going away from the app:
+   * closing it, switching apps or logging out all keep it running (Idle.plugin.js decides).
+   * It never takes clicks; tapping through it reaches the game.
+   */
+  const Badge = (() => {
+    const style = document.createElement("style");
+    style.textContent = `
+      #idle-badge{position:fixed;left:50%;top:calc(env(safe-area-inset-top, 0px) + 6px);transform:translate(-50%,-6px);z-index:9000;
+        display:flex;align-items:center;gap:7px;max-width:min(92vw,360px);padding:5px 11px 5px 8px;border-radius:999px;
+        background:rgba(18,24,18,.82);border:1px solid rgba(120,200,120,.55);color:#e6f5e6;
+        font:600 12px/1.2 system-ui,-apple-system,sans-serif;letter-spacing:.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+        pointer-events:none;opacity:0;transition:opacity .35s,transform .35s;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+      #idle-badge.on{opacity:1;transform:translate(-50%,0)}
+      #idle-badge .dot{flex:none;width:8px;height:8px;border-radius:50%;background:#5fd35f;box-shadow:0 0 0 0 rgba(95,211,95,.7);animation:idle-pulse 2.4s infinite}
+      #idle-badge .what{font-weight:400;color:#bfe0bf;overflow:hidden;text-overflow:ellipsis}
+      #idle-badge .lines{display:flex;flex-direction:column;min-width:0}
+      #idle-badge .main{display:flex;gap:4px;min-width:0}
+      #idle-badge .second{display:none;font-weight:400;font-size:11px;color:#d6c8ff;overflow:hidden;text-overflow:ellipsis}
+      #idle-badge.two{border-radius:14px}
+      #idle-badge.two .second{display:block}
+      #idle-badge.note{border-color:rgba(220,170,90,.6)}
+      #idle-badge.note .dot{background:#d9a441;animation:none}
+      @keyframes idle-pulse{0%{box-shadow:0 0 0 0 rgba(95,211,95,.6)}70%{box-shadow:0 0 0 7px rgba(95,211,95,0)}100%{box-shadow:0 0 0 0 rgba(95,211,95,0)}}
+      @media (max-width: 520px){#idle-badge{top:calc(env(safe-area-inset-top, 0px) + 2px);font-size:11px;padding:4px 10px 4px 7px}}
+      @media (prefers-reduced-motion: reduce){#idle-badge,#idle-badge .dot{transition:none;animation:none}}`;
+    document.head.appendChild(style);
+    const el = document.createElement("div");
+    el.id = "idle-badge";
+    el.setAttribute("role", "status");
+    el.innerHTML = '<span class="dot"></span><span class="lines"><span class="main"><span>Safe to leave</span><span class="what"></span></span><span class="second"></span></span>';
+    const mountBadge = () => document.body ? document.body.appendChild(el) : requestAnimationFrame(mountBadge);
+    mountBadge();
+    const label = el.querySelector(".main span");
+    const what = el.querySelector(".what");
+    const second = el.querySelector(".second");
+    return {
+      // `secondLine`: Second Self's line under it ("Second Self · Lobsters · 74/h · bait for 6 h").
+      // `note`: not safe, and why ("Crafting runes doesn't continue while you're away").
+      show(safe, activity, secondLine = null, note = null) {
+        if (safe) {
+          label.textContent = "Safe to leave";
+          what.textContent = activity ? `· keeps ${activity}` : "";
+          second.textContent = secondLine || "";
+        } else if (note) {
+          label.textContent = note;
+          what.textContent = "";
+          second.textContent = "";
+        }
+        el.classList.toggle("two", !!(safe && secondLine));
+        el.classList.toggle("note", !safe && !!note);
+        el.classList.toggle("on", !!safe || !!note);
+      },
+    };
+  })();
+
+  // ---- Keeping the save ------------------------------------------------------------------
+  // Ask the browser not to clear this site's storage when space runs low.
+  navigator.storage?.persist?.().then((granted) => console.log(`[idle] persistent storage: ${granted}`)).catch(() => {});
+
+  /**
+   * Backup files: every saved file (all characters, world edits) from IndexedDB in one JSON file the
+   * player keeps in Files / iCloud Drive, and restored from it. Opened from the hub menu's
+   * "Back up save" (or ::backup), and offered when the last backup is a few days old.
+   */
+  const Backup = (() => {
+    const DB = "osrs-idle-world";
+    const LAST = "idle-world:last-backup";
+    const SNOOZE = "idle-world:backup-snoozed";
+    const FORMAT = "idle-world-save";
+    const REMIND_DAYS = 3;
+    const idb = () => new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("files");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const done = (tx) => new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error); });
+    const toBase64 = (buffer) => {
+      const bytes = new Uint8Array(buffer);
+      let out = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(out);
+    };
+    const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0)).buffer;
+    const readAll = async () => {
+      const db = await idb();
+      const entries = [];
+      await new Promise((resolve, reject) => {
+        const request = db.transaction("files").objectStore("files").openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return resolve();
+          const v = cursor.value;
+          entries.push(v?.dir ? { path: cursor.key, dir: true } : { path: cursor.key, mtimeMs: v?.mtimeMs, data: toBase64(v.data) });
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error);
+      });
+      db.close();
+      return entries;
+    };
+    const days = (ms) => Math.floor((Date.now() - ms) / 86_400_000);
+    const lastBackup = () => { try { return Number(localStorage.getItem(LAST)) || 0; } catch { return 0; } };
+    const characters = (entries) => entries.filter((e) => !e.dir && /\/saves\//.test(e.path)).length;
+
+    const box = document.createElement("div");
+    box.id = "idle-backup";
+    box.innerHTML = `
+      <style>
+        #idle-backup{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;padding:16px}
+        #idle-backup .panel{background:#3e3529;border:2px solid #000;box-shadow:inset 0 0 0 1px #5a5245;color:#ff981f;max-width:360px;width:100%;padding:14px;font:13px/1.4 "RuneScape Small",Verdana,sans-serif}
+        #idle-backup h2{margin:0 0 6px;font-size:16px;text-align:center}
+        #idle-backup p{margin:6px 0;color:#fff}
+        #idle-backup .muted{color:#c8c0a8;font-size:12px}
+        #idle-backup button{display:block;width:100%;margin-top:8px;background:#5a5245;color:#ff981f;border:1px solid #000;padding:10px;font:inherit;border-radius:3px}
+        #idle-backup button.primary{background:#2f6b2f;color:#fff}
+        #idle-backup .msg{color:#7fff7f;min-height:1em}
+        #idle-backup .msg.bad{color:#ff6060}
+      </style>
+      <div class="panel">
+        <h2>Back up save</h2>
+        <p class="status"></p>
+        <p class="muted">Your progress is stored in this browser on this phone. A backup file keeps it safe if Safari clears its data: save it to Files or iCloud Drive.</p>
+        <button type="button" class="primary save">Save backup file</button>
+        <button type="button" class="restore">Restore from a backup file</button>
+        <button type="button" class="close">Close</button>
+        <p class="msg"></p>
+        <input type="file" accept=".json,application/json" style="display:none">
+      </div>`;
+    const mountBox = () => document.body ? document.body.appendChild(box) : requestAnimationFrame(mountBox);
+    mountBox();
+    const $ = (sel) => box.querySelector(sel);
+    const say = (text, bad = false) => { $(".msg").textContent = text; $(".msg").className = bad ? "msg bad" : "msg"; };
+    const refresh = () => {
+      const last = lastBackup();
+      $(".status").textContent = last ? `Last backup: ${days(last) === 0 ? "today" : `${days(last)} day${days(last) === 1 ? "" : "s"} ago`}.` : "You have not made a backup yet.";
+    };
+    const open = () => { refresh(); say(""); box.style.display = "flex"; };
+    const close = () => { box.style.display = "none"; };
+    $(".close").onclick = close;
+    box.addEventListener("click", (e) => { if (e.target === box) close(); });
+
+    $(".save").onclick = async () => {
+      try {
+        say("Saving...");
+        await flush(false);
+        const entries = await readAll();
+        if (!characters(entries)) { say("There is nothing saved yet to back up.", true); return; }
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+        const json = JSON.stringify({ format: FORMAT, version: 1, savedAt: new Date().toISOString(), files: entries });
+        const file = new File([json], `idle-world-backup-${stamp}.json`, { type: "application/json" });
+        let saved = false;
+        if (navigator.canShare?.({ files: [file] })) {
+          try { await navigator.share({ files: [file], title: "Idle World backup" }); saved = true; }
+          catch (e) { if (e?.name === "AbortError") { say("Backup not saved.", true); return; } }
+        }
+        if (!saved) {
+          const url = URL.createObjectURL(file);
+          const a = Object.assign(document.createElement("a"), { href: url, download: file.name });
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        }
+        try { localStorage.setItem(LAST, String(Date.now())); localStorage.removeItem(SNOOZE); } catch {}
+        refresh();
+        say(`Backup made (${(json.length / 1024).toFixed(0)} KB). Keep the file somewhere safe.`);
+      } catch (e) {
+        say(`Backup failed: ${e?.message ?? e}`, true);
+      }
+    };
+
+    $(".restore").onclick = () => $("input").click();
+    $("input").onchange = async () => {
+      const chosen = $("input").files?.[0];
+      $("input").value = "";
+      if (!chosen) return;
+      try {
+        const backup = JSON.parse(await chosen.text());
+        if (backup?.format !== FORMAT || !Array.isArray(backup.files)) throw new Error("this is not an Idle World backup file");
+        const when = backup.savedAt ? new Date(backup.savedAt).toLocaleString() : "an unknown date";
+        if (!confirm(`Restore the backup from ${when}? Your current progress in this browser is replaced by it.`)) return;
+        say("Restoring...");
+        worker.terminate(); // nothing may save over the restored files
+        const db = await idb();
+        const tx = db.transaction("files", "readwrite");
+        const store = tx.objectStore("files");
+        store.clear();
+        for (const e of backup.files) store.put(e.dir ? { dir: true } : { data: fromBase64(e.data), mtimeMs: e.mtimeMs ?? Date.now() }, e.path);
+        await done(tx);
+        db.close();
+        try { localStorage.setItem(LAST, String(Date.parse(backup.savedAt) || Date.now())); } catch {}
+        say("Restored. Restarting...");
+        setTimeout(() => location.reload(), 600);
+      } catch (e) {
+        say(`Restore failed: ${e?.message ?? e}`, true);
+      }
+    };
+
+    /** A few days without a backup (and something to lose): offer one, at most once a day. */
+    const remind = async () => {
+      try {
+        const last = lastBackup();
+        const snoozed = Number(localStorage.getItem(SNOOZE)) || 0;
+        if ((last && days(last) < REMIND_DAYS) || days(snoozed) < 1) return;
+        const entries = await readAll();
+        if (!characters(entries)) return;
+        if (!last) {
+          // First backup: only once there has been a while of play to protect.
+          const first = Number(localStorage.getItem("idle-world:first-seen")) || Date.now();
+          localStorage.setItem("idle-world:first-seen", String(first));
+          if (Date.now() - first < 30 * 60_000) return;
+        }
+        localStorage.setItem(SNOOZE, String(Date.now()));
+        open();
+      } catch {}
+    };
+    /** The whole save as a backup file's text (null with nothing saved): the iPhone app keeps it in Documents. */
+    const exportJson = async () => {
+      const entries = await readAll();
+      if (!characters(entries)) return null;
+      return JSON.stringify({ format: FORMAT, version: 1, savedAt: new Date().toISOString(), files: entries });
+    };
+    /**
+     * Before the world boots: a backup's files go in when this browser storage holds no save (the
+     * app reinstalled, or its web storage cleared), so the app's own copy brings the game back.
+     */
+    const restoreIfEmpty = async (json) => {
+      if (characters(await readAll())) return false;
+      const backup = JSON.parse(json);
+      if (backup?.format !== FORMAT || !Array.isArray(backup.files)) return false;
+      const db = await idb();
+      const tx = db.transaction("files", "readwrite");
+      const store = tx.objectStore("files");
+      for (const e of backup.files) store.put(e.dir ? { dir: true } : { data: fromBase64(e.data), mtimeMs: e.mtimeMs ?? Date.now() }, e.path);
+      await done(tx);
+      db.close();
+      console.log(`[idle] restored ${characters(backup.files)} save file(s) from the app's copy`);
+      return true;
+    };
+    // The app keeps its own copy of the save (Documents), so no reminders there.
+    return { open, remind: window.__IDLE_APP__ ? async () => {} : remind, exportJson, restoreIfEmpty };
+  })();
+
+  window.__idleWorld = {
+    worker, flush, badge: Badge, memlog: MemLog,
+    // The phone hotkey bar's Hub button (three taps): HubEscape.IdleWorld.js, through the worker.
+    hubNow: () => worker.postMessage({ type: "hub" }),
+    // The iPhone app, going to the background (the page's own visibilitychange suspends the run): save,
+    // then take the whole save as text for its Documents copy.
+    exportSave: async () => { await flush(false); return Backup.exportJson(); }, checkin: Checkin, backup: () => Backup.open(), resume: () => worker.postMessage({ type: "resume" }) };
+})();
